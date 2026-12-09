@@ -11,7 +11,7 @@ permissions:
 env:
   OLLAMA_VERSION: v0.40.21
   OLLAMA_SHA256: cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b
-  MODEL: qwen3:1.7b
+  MODEL: qwen3:4b-instruct
   UV_VERSION: "0.10.9"
 
 jobs:
@@ -48,13 +48,18 @@ jobs:
           echo "LiteLLM commit under test $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Start the proxy
         run: |
-          nohup litellm/.venv/bin/litellm --config "$GITHUB_WORKSPACE/harness/proof/config_thinking.yaml" --port 4000 > proxy.log 2>&1 &
+          nohup litellm/.venv/bin/litellm --config "$GITHUB_WORKSPACE/harness/proof/config_generate.yaml" --port 4000 > proxy.log 2>&1 &
           for i in $(seq 1 120); do curl -sf localhost:4000/health/liveliness && break; sleep 1; done
           curl -sf localhost:4000/health/liveliness
-      - name: Probe
+      - name: Probe tool_choice
         run: |
-          python "$GITHUB_WORKSPACE/harness/proof/probe_thinking.py" http://localhost:4000 http://localhost:11434 qwen-think "$MODEL" | tee probe.txt
-          { echo '```'; cat probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python "$GITHUB_WORKSPACE/harness/proof/probe_tool_choice.py" http://localhost:4000 qwen-local | tee tc.txt
+          { echo '```'; cat tc.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Regression probe
+        if: always()
+        run: |
+          python "$GITHUB_WORKSPACE/harness/proof/probe_live.py" http://localhost:4000 http://localhost:11434 qwen-local "$MODEL" | tee rp.txt
+          { echo '```'; cat rp.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Logs
         if: always()
         run: tail -n 60 proxy.log || true
