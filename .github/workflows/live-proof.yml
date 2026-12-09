@@ -25,6 +25,7 @@ jobs:
       refs: ${{ steps.r.outputs.refs }}
       after: ${{ steps.r.outputs.after }}
       before: ${{ steps.r.outputs.before }}
+      live: ${{ steps.r.outputs.live }}
     steps:
       - uses: actions/checkout@v4
       - id: r
@@ -32,9 +33,11 @@ jobs:
           echo "refs=$(jq -c . proof/refs.json)" >> "$GITHUB_OUTPUT"
           echo "after=$(jq -r '.[] | select(.leg=="after") | .ref' proof/refs.json)" >> "$GITHUB_OUTPUT"
           echo "before=$(jq -r '.[] | select(.leg=="before") | .ref' proof/refs.json)" >> "$GITHUB_OUTPUT"
+          if [ -f proof/skip_live ]; then echo "live=false" >> "$GITHUB_OUTPUT"; else echo "live=true" >> "$GITHUB_OUTPUT"; fi
 
   live:
     needs: refs
+    if: needs.refs.outputs.live == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 75
     strategy:
@@ -120,5 +123,27 @@ jobs:
           set +e
           uv run --no-sync pytest tests/unit/llms/ollama/test_ollama_chat_transformation.py -q -p no:cacheprovider -k "tool_choice" 2>&1 | tail -n 12 | tee -a "$GITHUB_STEP_SUMMARY"
           git checkout -- litellm/llms/ollama/chat/transformation.py
+      - name: basedpyright on the changed files, fix vs merge base (new diagnostics only)
+        run: |
+          files="litellm/llms/ollama/chat/transformation.py tests/unit/llms/ollama/test_ollama_chat_transformation.py"
+          uv run --no-sync basedpyright --outputjson $files > after.json || true
+          git stash --quiet || true
+          git checkout --quiet "${{ needs.refs.outputs.before }}" -- $files
+          uv run --no-sync basedpyright --outputjson $files > before.json || true
+          git checkout --quiet "${{ needs.refs.outputs.after }}" -- $files
+          python3 - <<'PY'
+          import json, collections
+          def diags(p):
+              d = json.load(open(p))["generalDiagnostics"]
+              return collections.Counter((x["file"].split("litellm/", 1)[-1], x.get("rule"), x["message"].split("\n")[0][:160]) for x in d if x["severity"] == "error")
+          b, a = diags("before.json"), diags("after.json")
+          print("errors before:", sum(b.values()), "after:", sum(a.values()))
+          for k, n in (a - b).items():
+              print("NEW", n, k)
+          for line in (x for x in json.load(open("after.json"))["generalDiagnostics"] if x["severity"] == "error"):
+              key = (line["file"].split("litellm/", 1)[-1], line.get("rule"), line["message"].split("\n")[0][:160])
+              if key in (a - b):
+                  print("   at", key[0], "line", line["range"]["start"]["line"] + 1, ":", line["message"][:300])
+          PY
       - name: make lint
         run: set -o pipefail; make lint 2>&1 | tail -n 60
