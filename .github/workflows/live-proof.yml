@@ -111,6 +111,7 @@ jobs:
         run: |
           pip install -q "uv==${UV_VERSION}"
           make install-dev
+          uv sync --inexact --frozen --group proxy-dev --extra proxy   # the proxy deps (orjson) the openapi docs gate imports
       - name: The changed test file passes at the fix commit
         run: set -o pipefail; uv run --no-sync pytest tests/unit/llms/ollama/test_ollama_chat_transformation.py -q -p no:cacheprovider 2>&1 | tail -n 5 | tee -a "$GITHUB_STEP_SUMMARY"
       - name: The new tests fail against main's code (regression sensitivity)
