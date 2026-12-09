@@ -68,10 +68,10 @@ jobs:
           nohup litellm/.venv/bin/litellm --config "$GITHUB_WORKSPACE/harness/proof/config.yaml" --port 4000 > proxy.log 2>&1 &
           for i in $(seq 1 120); do curl -sf localhost:4000/health/liveliness && break; sleep 1; done
           curl -sf localhost:4000/health/liveliness
-      - name: Probe (direct Ollama baseline, then every proxy endpoint)
+      - name: Probe tool_choice on every endpoint
         run: |
-          python "$GITHUB_WORKSPACE/harness/proof/probe_live.py" http://localhost:4000 http://localhost:11434 qwen-local "$MODEL" | tee probe.txt
-          { echo '```'; cat probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python "$GITHUB_WORKSPACE/harness/proof/probe_tool_choice.py" http://localhost:4000 qwen-local | tee probe_tool_choice.txt
+          { echo '```'; cat probe_tool_choice.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Logs
         if: always()
         run: |
