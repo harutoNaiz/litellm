@@ -1,5 +1,8 @@
-# Live proof for a LiteLLM fix: real Ollama + the LiteLLM proxy on a GitHub runner, no mocks.
-# Each entry in proof/refs.json is a LiteLLM commit (or "main" = upstream main at run time); each gets its own job.
+# Proof for a LiteLLM fix, run on a GitHub runner in this fork (fork-only branch; not for upstream).
+#   live:  real Ollama + the LiteLLM proxy, no mocks. One job per entry in proof/refs.json (before = merge base,
+#          after = the fix commit), each running the same probes against every endpoint.
+#   unit:  the changed test file at the fix commit, the new tests against main's code (they must fail there),
+#          and `make lint` exactly as the repo defines it.
 name: live-proof
 
 on:
@@ -13,33 +16,40 @@ env:
   OLLAMA_VERSION: v0.40.21
   OLLAMA_SHA256: cd138f8e33433ad7d5c227859e7dc04f6333e69fb1ad1729da5d972602064d7b
   MODEL: qwen3:4b-instruct
+  UV_VERSION: "0.10.9"
 
 jobs:
   refs:
     runs-on: ubuntu-latest
     outputs:
       refs: ${{ steps.r.outputs.refs }}
+      after: ${{ steps.r.outputs.after }}
+      before: ${{ steps.r.outputs.before }}
     steps:
       - uses: actions/checkout@v4
       - id: r
-        run: echo "refs=$(jq -c . proof/refs.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "refs=$(jq -c . proof/refs.json)" >> "$GITHUB_OUTPUT"
+          echo "after=$(jq -r '.[] | select(.leg=="after") | .ref' proof/refs.json)" >> "$GITHUB_OUTPUT"
+          echo "before=$(jq -r '.[] | select(.leg=="before") | .ref' proof/refs.json)" >> "$GITHUB_OUTPUT"
 
-  proof:
+  live:
     needs: refs
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
-        ref: ${{ fromJSON(needs.refs.outputs.refs) }}
+        target: ${{ fromJSON(needs.refs.outputs.refs) }}
+    name: live (${{ matrix.target.leg }})
     steps:
       - uses: actions/checkout@v4
         with:
           path: harness
       - uses: actions/checkout@v4
         with:
-          repository: ${{ matrix.ref == 'main' && 'BerriAI/litellm' || github.repository }}
-          ref: ${{ matrix.ref }}
+          repository: ${{ matrix.target.repo }}
+          ref: ${{ matrix.target.ref }}
           path: litellm
           fetch-depth: 1
       - uses: actions/setup-python@v5
@@ -56,13 +66,12 @@ jobs:
           OLLAMA_NUM_PARALLEL=1 OLLAMA_KEEP_ALIVE=-1 nohup ollama serve > ollama.log 2>&1 &
           for i in $(seq 1 60); do curl -sf localhost:11434/api/version && break; sleep 1; done
           ollama pull "$MODEL" && ollama list
-      - name: Install LiteLLM at the ref under test
+      - name: Install LiteLLM at the commit under test (make install-proxy-dev)
         working-directory: litellm
         run: |
-          # the project's own proxy dev setup (make install-proxy-dev), with the uv version its CI pins
-          pip install -q "uv==0.10.9" requests
+          pip install -q "uv==${UV_VERSION}" requests
           uv sync --frozen --group proxy-dev --extra proxy
-          echo "LiteLLM commit under test: $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "${{ matrix.target.leg }}: LiteLLM commit under test $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Start the proxy
         run: |
           nohup litellm/.venv/bin/litellm --config "$GITHUB_WORKSPACE/harness/proof/config.yaml" --port 4000 > proxy.log 2>&1 &
@@ -72,8 +81,43 @@ jobs:
         run: |
           python "$GITHUB_WORKSPACE/harness/proof/probe_tool_choice.py" http://localhost:4000 qwen-local | tee probe_tool_choice.txt
           { echo '```'; cat probe_tool_choice.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Regression probe (ids, parallel, non-ASCII, typed args vs Ollama's own output)
+        run: |
+          python "$GITHUB_WORKSPACE/harness/proof/probe_live.py" http://localhost:4000 http://localhost:11434 qwen-local "$MODEL" | tee probe_live.txt
+          { echo '```'; grep -E "^(## |ok |DIFF|FAIL|findings)" probe_live.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Logs
         if: always()
         run: |
-          tail -n 60 proxy.log || true
-          tail -n 20 ollama.log || true
+          tail -n 40 proxy.log || true
+
+  unit:
+    needs: refs
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - name: Check out upstream as origin, then the fix commit
+        uses: actions/checkout@v4
+        with:
+          repository: BerriAI/litellm
+          fetch-depth: 400
+      - run: |
+          git fetch --quiet https://github.com/${{ github.repository }} "${{ needs.refs.outputs.after }}"
+          git checkout --quiet "${{ needs.refs.outputs.after }}"
+          echo "fix commit $(git rev-parse HEAD), merge base $(git merge-base HEAD origin/main)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: make install-dev
+        run: |
+          pip install -q "uv==${UV_VERSION}"
+          make install-dev
+      - name: The changed test file passes at the fix commit
+        run: set -o pipefail; uv run --no-sync pytest tests/unit/llms/ollama/test_ollama_chat_transformation.py -q -p no:cacheprovider 2>&1 | tail -n 5 | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: The new tests fail against main's code (regression sensitivity)
+        run: |
+          git show "${{ needs.refs.outputs.before }}:litellm/llms/ollama/chat/transformation.py" > litellm/llms/ollama/chat/transformation.py
+          set +e
+          uv run --no-sync pytest tests/unit/llms/ollama/test_ollama_chat_transformation.py -q -p no:cacheprovider -k "tool_choice" 2>&1 | tail -n 12 | tee -a "$GITHUB_STEP_SUMMARY"
+          git checkout -- litellm/llms/ollama/chat/transformation.py
+      - name: make lint
+        run: set -o pipefail; make lint 2>&1 | tail -n 60

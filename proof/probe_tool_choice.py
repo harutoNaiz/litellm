@@ -95,6 +95,73 @@ def responses(choice, stream):
     return names, text, None
 
 
+def after_tool_result(key, choice, stream):
+    """The agent's final step: the tool already ran, and tool_choice asks for a text answer now."""
+    if key == "chat":
+        body = {"model": PMODEL, "stream": stream, "temperature": 0, "tool_choice": choice,
+                "tools": [{"type": "function", "function": {"name": n, "description": d, "parameters": p}} for n, (d, p) in TOOLS.items()],
+                "messages": [{"role": "user", "content": PROMPT},
+                             {"role": "assistant", "content": None, "tool_calls": [
+                                 {"id": "call_1", "type": "function", "function": {"name": "get_server_time", "arguments": "{}"}}]},
+                             {"role": "tool", "tool_call_id": "call_1", "content": "12:00 UTC"}]}
+        path = "/v1/chat/completions"
+    elif key == "messages":
+        body = {"model": PMODEL, "max_tokens": 256, "stream": stream, "tool_choice": choice,
+                "tools": [{"name": n, "description": d, "input_schema": p} for n, (d, p) in TOOLS.items()],
+                "messages": [{"role": "user", "content": PROMPT},
+                             {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_server_time", "input": {}}]},
+                             {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "12:00 UTC"}]}]}
+        path = "/v1/messages"
+    else:
+        body = {"model": PMODEL, "stream": stream, "tool_choice": choice,
+                "tools": [{"type": "function", "name": n, "description": d, "parameters": p} for n, (d, p) in TOOLS.items()],
+                "input": [{"role": "user", "content": PROMPT},
+                          {"type": "function_call", "call_id": "call_1", "name": "get_server_time", "arguments": "{}"},
+                          {"type": "function_call_output", "call_id": "call_1", "output": "12:00 UTC"}]}
+        path = "/v1/responses"
+    r = requests.post(f"{PROXY}{path}", json=body, headers=KEY, stream=stream, timeout=600)
+    r.encoding = "utf-8"
+    if not r.ok:
+        return None, None, f"HTTP {r.status_code} {r.text[:200]}"
+    return PARSE[key](r, stream)
+
+
+def parse_chat(r, stream):
+    if stream:
+        names, text = {}, ""
+        for ev in sse(r):
+            d = (ev.get("choices") or [{}])[0].get("delta", {})
+            text += d.get("content") or ""
+            for tc in d.get("tool_calls") or []:
+                names[tc.get("index", 0)] = names.get(tc.get("index", 0), "") + ((tc.get("function") or {}).get("name") or "")
+        return list(names.values()), text, None
+    m = r.json()["choices"][0]["message"]
+    return [t["function"]["name"] for t in m.get("tool_calls") or []], m.get("content") or "", None
+
+
+def parse_messages(r, stream):
+    if stream:
+        names, text = [], ""
+        for ev in sse(r):
+            if ev.get("type") == "content_block_start" and ev["content_block"].get("type") == "tool_use":
+                names.append(ev["content_block"]["name"])
+            if ev.get("type") == "content_block_delta" and ev["delta"].get("type") == "text_delta":
+                text += ev["delta"].get("text") or ""
+        return names, text, None
+    content = r.json().get("content", [])
+    return ([b["name"] for b in content if b.get("type") == "tool_use"],
+            "".join(b.get("text", "") for b in content if b.get("type") == "text"), None)
+
+
+def parse_responses(r, stream):
+    out = [ev["item"] for ev in sse(r) if ev.get("type") == "response.output_item.done"] if stream else r.json().get("output", [])
+    names = [o["name"] for o in out if o.get("type") == "function_call"]
+    text = "".join(c.get("text", "") for o in out if o.get("type") == "message" for c in o.get("content", []))
+    return names, text, None
+
+
+PARSE = {"chat": parse_chat, "messages": parse_messages, "responses": parse_responses}
+
 violations = 0
 for label, fn, key in (("/v1/chat/completions", chat, "chat"), ("/v1/messages", messages, "messages"), ("/v1/responses", responses, "responses")):
     for kind in ("auto", "none", "required", "named"):
@@ -110,4 +177,19 @@ for label, fn, key in (("/v1/chat/completions", chat, "chat"), ("/v1/messages", 
             violations += bad
             tag = "VIOLATION" if bad else ("info     " if kind in ("required", "named") else "ok       ")
             print(f"{tag} {label:20} tool_choice={kind:8} stream={str(stream):5} tool_calls={names} text={json.dumps((text or '')[:80], ensure_ascii=False)}", flush=True)
+print("\n# turn after a tool result (an agent's final-summary step)")
+for label, key in (("/v1/chat/completions", "chat"), ("/v1/messages", "messages"), ("/v1/responses", "responses")):
+    for kind in ("auto", "none"):
+        for stream in (False, True):
+            try:
+                names, text, err = after_tool_result(key, CHOICES[key][kind], stream)
+            except Exception as e:
+                names, text, err = None, None, f"{type(e).__name__}: {str(e)[:200]}"
+            if err:
+                print(f"ERROR     {label:20} after-result tool_choice={kind:4} stream={str(stream):5} {err}", flush=True)
+                continue
+            bad = kind == "none" and (bool(names) or not (text or "").strip())
+            violations += bad
+            tag = "VIOLATION" if bad else "ok       "
+            print(f"{tag} {label:20} after-result tool_choice={kind:4} stream={str(stream):5} tool_calls={names} text={json.dumps((text or '')[:80], ensure_ascii=False)}", flush=True)
 print(f"\nviolations of tool_choice=none: {violations}")
