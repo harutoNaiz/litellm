@@ -63,12 +63,12 @@ jobs:
           echo "LiteLLM commit under test: $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Start the proxy
         run: |
-          nohup litellm --config harness/proof/config.yaml --port 4000 > proxy.log 2>&1 &
+          nohup litellm --config "$GITHUB_WORKSPACE/harness/proof/config.yaml" --port 4000 > proxy.log 2>&1 &
           for i in $(seq 1 120); do curl -sf localhost:4000/health/liveliness && break; sleep 1; done
           curl -sf localhost:4000/health/liveliness
       - name: Probe (direct Ollama baseline, then every proxy endpoint)
         run: |
-          python harness/proof/probe_live.py http://localhost:4000 http://localhost:11434 qwen-local "$MODEL" | tee probe.txt
+          python "$GITHUB_WORKSPACE/harness/proof/probe_live.py" http://localhost:4000 http://localhost:11434 qwen-local "$MODEL" | tee probe.txt
           { echo '```'; cat probe.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Logs
         if: always()
