@@ -1,0 +1,7 @@
+model_list:
+  - model_name: qwen-local
+    litellm_params:
+      model: ollama_chat/qwen3:4b-instruct
+      api_base: http://localhost:11434
+general_settings:
+  master_key: proof-local-key
