@@ -59,11 +59,13 @@ jobs:
       - name: Install LiteLLM at the ref under test
         working-directory: litellm
         run: |
-          pip install -q -e ".[proxy]" requests
+          # the project's own proxy dev setup (make install-proxy-dev), with the uv version its CI pins
+          pip install -q "uv==0.10.9" requests
+          uv sync --frozen --group proxy-dev --extra proxy
           echo "LiteLLM commit under test: $(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Start the proxy
         run: |
-          nohup litellm --config "$GITHUB_WORKSPACE/harness/proof/config.yaml" --port 4000 > proxy.log 2>&1 &
+          nohup litellm/.venv/bin/litellm --config "$GITHUB_WORKSPACE/harness/proof/config.yaml" --port 4000 > proxy.log 2>&1 &
           for i in $(seq 1 120); do curl -sf localhost:4000/health/liveliness && break; sleep 1; done
           curl -sf localhost:4000/health/liveliness
       - name: Probe (direct Ollama baseline, then every proxy endpoint)
